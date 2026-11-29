@@ -1,0 +1,533 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Controlled Android sign-only child</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 1rem; line-height: 1.35; }
+    button { font: inherit; padding: .75rem 1rem; touch-action: manipulation; }
+    pre, textarea { box-sizing: border-box; overflow-wrap: anywhere; white-space: pre-wrap; width: 100%; }
+    textarea { min-height: 12rem; }
+    .ok { color: #087a39; }
+    .bad { color: #a11; }
+  </style>
+</head>
+<body>
+  <h1>Android origin-attribution control — signing child</h1>
+  <p>This page requests one raw signature through <code>eth_signTransaction</code>. It invokes no broadcast method.</p>
+  <button id="run" type="button" disabled>Automatic sign-only request pending</button>
+  <button id="copy" type="button" disabled>Copy frozen evidence</button>
+  <button id="download" type="button" disabled>Download frozen evidence</button>
+  <button id="recover" type="button" disabled>Recover locally stored evidence</button>
+  <p id="status">Initializing…</p>
+  <p id="evidence-hash"></p>
+  <pre id="summary"></pre>
+  <textarea id="evidence" readonly aria-label="Frozen evidence"></textarea>
+<script>
+(() => {
+  'use strict';
+  const executingScriptText = document.currentScript?.textContent ?? '';
+
+  const HARNESS_RELEASE = 'oneinch-android-origin-attribution-v7';
+  const AUTOSTART_DELAY_MS = 5_000;
+  const params = new URLSearchParams(location.search);
+  const autostart = params.get('autostart');
+  const parentOrigin = params.get('parentOrigin');
+  const experimentId = params.get('experiment');
+  const deploymentId = params.get('deployment');
+  const sessionCommitment = params.get('session');
+  const framed = window.top !== window;
+  const fixture = Object.freeze({
+    harnessRelease: HARNESS_RELEASE,
+    experimentId,
+    deploymentId,
+    sessionCommitment,
+    owner: params.get('from'),
+    recipient: params.get('to'),
+    chainId: 8453,
+    nonce: '0x7fffffff',
+    value: '0x1',
+    gas: '0x5208',
+    data: '0x',
+    chainSwitchRequestId: 8452999,
+    chainVerifyRequestId: 8453000,
+    requestId: 8453001,
+    broadcast: false,
+    autostart: true,
+    autostartDelayMs: AUTOSTART_DELAY_MS,
+    mode: framed ? 'framed' : 'direct',
+  });
+  const storageKey = `oneinch-origin-attribution/${experimentId}/${fixture.mode}`;
+  const sessionId = crypto.randomUUID();
+  const records = [];
+  let sequence = 0;
+  let phase = 'initializing';
+  let requestJson = '';
+  let requestSha256 = '';
+  let chainSwitchRequestJson = '';
+  let chainSwitchRequestSha256 = '';
+  let chainVerifyRequestJson = '';
+  let chainVerifyRequestSha256 = '';
+  let activeTrigger = '';
+  let frozenEvidence = '';
+  let frozenEvidenceSha256 = '';
+  let documentIdentity = null;
+
+  const status = document.querySelector('#status');
+  const summary = document.querySelector('#summary');
+  const run = document.querySelector('#run');
+  const copy = document.querySelector('#copy');
+  const download = document.querySelector('#download');
+  const recover = document.querySelector('#recover');
+  const evidence = document.querySelector('#evidence');
+  const evidenceHash = document.querySelector('#evidence-hash');
+
+  function bytesToHex(bytes) {
+    return [...bytes].map(value => value.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function sha256(text) {
+    return bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))));
+  }
+
+  async function probeDocumentIdentity() {
+    const serviceWorkerRegistrations = navigator.serviceWorker ? await navigator.serviceWorker.getRegistrations() : [];
+    if (navigator.serviceWorker?.controller || serviceWorkerRegistrations.length !== 0) throw new Error('service-worker state prevents immutable document attribution');
+    const response = await fetch(location.href, { cache: 'no-store', credentials: 'same-origin', redirect: 'error' });
+    if (!response.ok || response.url !== location.href) throw new Error('same-URL response probe did not return this exact child URL');
+    const contentType = response.headers.get('content-type') ?? '';
+    if (!contentType.toLowerCase().includes('text/html')) throw new Error('same-URL response probe did not return HTML');
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return {
+      executingScriptSha256: await sha256(executingScriptText),
+      serviceWorkerControlled: false,
+      serviceWorkerRegistrationCount: 0,
+      sameUrlResponse: { url: response.url, bytes: bytes.length, sha256: bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))) },
+    };
+  }
+
+  function isAllowedSecureUrl(url) {
+    return url.protocol === 'https:' || (url.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(url.hostname));
+  }
+
+  function context() {
+    return {
+      harnessRelease: HARNESS_RELEASE,
+      experimentId,
+      deploymentId,
+      sessionCommitment,
+      origin: location.origin,
+      href: location.href,
+      referrer: document.referrer,
+      framed,
+      parentOrigin,
+      secureContext: window.isSecureContext,
+      userAgent: navigator.userAgent,
+      bridge: {
+        jsBridgeType: typeof window.jsBridge,
+        postEvmMessageType: typeof window.jsBridge?.postEvmMessage,
+        normalProviderType: typeof window.ethereum,
+        callbackRegistryType: typeof window.oneInchIOSProviderCallbacks,
+      },
+      documentIdentity,
+    };
+  }
+
+  function record(kind, details = {}) {
+    const entry = { sequence: ++sequence, capturedAt: new Date().toISOString(), kind, details };
+    records.push(entry);
+    render();
+    return entry;
+  }
+
+  function fail(message) {
+    phase = 'blocked';
+    status.className = 'bad';
+    status.textContent = `BLOCKED: ${message}`;
+    record('blocked', { message });
+    run.disabled = true;
+  }
+
+  function buildEvidence(frozenAt) {
+    return {
+      schema: 'oneinch-android-sign-only-child-v2',
+      sessionId,
+      frozenAt,
+      experiment: {
+        harnessRelease: HARNESS_RELEASE,
+        experimentId,
+        deploymentId,
+        sessionCommitment,
+      },
+      page: context(),
+      fixture,
+      requestJson,
+      requestSha256,
+      chainAdmission: {
+        switchRequestJson: chainSwitchRequestJson,
+        switchRequestSha256: chainSwitchRequestSha256,
+        verifyRequestJson: chainVerifyRequestJson,
+        verifyRequestSha256: chainVerifyRequestSha256,
+      },
+      boundaries: {
+        harnessContainsBroadcastMethod: false,
+        framedChildResultAccessEstablished: false,
+      },
+      records: records.slice(),
+    };
+  }
+
+  function render() {
+    summary.textContent = JSON.stringify({
+      phase,
+      sessionId,
+      page: context(),
+      fixture,
+      requestSha256,
+      chainAdmission: {
+        switchRequestSha256: chainSwitchRequestSha256,
+        verifyRequestSha256: chainVerifyRequestSha256,
+      },
+      records,
+    }, null, 2);
+  }
+
+  async function exposeFrozenEvidence(serialized) {
+    frozenEvidence = serialized;
+    frozenEvidenceSha256 = await sha256(serialized);
+    evidence.value = serialized;
+    evidenceHash.textContent = `Frozen evidence: ${new TextEncoder().encode(serialized).length} bytes · SHA-256 ${frozenEvidenceSha256}`;
+    copy.disabled = false;
+    download.disabled = false;
+  }
+
+  async function freezeResult() {
+    if (frozenEvidence) return;
+    const serialized = JSON.stringify(buildEvidence(new Date().toISOString()), null, 2);
+    try { localStorage.setItem(storageKey, serialized); } catch {}
+    await exposeFrozenEvidence(serialized);
+  }
+
+  async function captureResult(error, result, source) {
+    const expectedPhase = phase === 'requested';
+    record('sign-result', { source, expectedPhase, error: error ?? null, result: result ?? null });
+    phase = !expectedPhase || error ? 'failed' : 'completed';
+    status.className = phase === 'completed' ? 'ok' : 'bad';
+    status.textContent = phase === 'completed' ? 'SIGNATURE RETURNED — HARNESS REQUESTED NO BROADCAST — EVIDENCE FROZEN' : 'SIGNATURE FAILED OR ARRIVED OUT OF PHASE — EVIDENCE FROZEN';
+    run.disabled = true;
+    await freezeResult();
+    render();
+  }
+
+  function freezeFailure(message, details = {}) {
+    phase = 'failed';
+    status.className = 'bad';
+    status.textContent = `CHAIN ADMISSION FAILED — ${message} — EVIDENCE FROZEN`;
+    record('chain-admission-failed', { message, ...details });
+    run.disabled = true;
+    void freezeResult();
+    render();
+  }
+
+  function normalizedChainId(result) {
+    const value = typeof result === 'string' ? result : result?.result;
+    return typeof value === 'string' ? value.toLowerCase() : '';
+  }
+
+  function postBridgeRequest(kind, json, hash) {
+    if (typeof window.jsBridge?.postEvmMessage !== 'function') {
+      freezeFailure('window.jsBridge.postEvmMessage is unavailable', { kind });
+      return false;
+    }
+    record(kind, { requestJson: json, requestSha256: hash });
+    try {
+      window.jsBridge.postEvmMessage(json);
+      return true;
+    } catch (error) {
+      freezeFailure(`native bridge rejected ${kind}: ${error instanceof Error ? error.message : String(error)}`, { kind });
+      return false;
+    }
+  }
+
+  function installLocalCallbacks() {
+    const callbacks = window.oneInchIOSProviderCallbacks;
+    if (!callbacks || typeof callbacks !== 'object') {
+      freezeFailure('window.oneInchIOSProviderCallbacks is unavailable');
+      return false;
+    }
+    callbacks[String(fixture.chainSwitchRequestId)] = (error, result) => {
+      const expectedPhase = phase === 'switching-chain';
+      record('chain-switch-result', { expectedPhase, error: error ?? null, result: result ?? null });
+      if (!expectedPhase || error) {
+        freezeFailure('Base chain switch failed or arrived out of phase', { error: error ?? null, result: result ?? null });
+        return;
+      }
+      phase = 'verifying-chain';
+      postBridgeRequest('chain-verification-requested', chainVerifyRequestJson, chainVerifyRequestSha256);
+    };
+    callbacks[String(fixture.chainVerifyRequestId)] = (error, result) => {
+      const expectedPhase = phase === 'verifying-chain';
+      const chainId = normalizedChainId(result);
+      record('chain-verification-result', { expectedPhase, error: error ?? null, result: result ?? null, chainId });
+      if (!expectedPhase || error || chainId !== '0x2105') {
+        freezeFailure('the stock WebView did not verify Base chain 8453', { error: error ?? null, result: result ?? null, chainId });
+        return;
+      }
+      record('chain-verified', { chainId });
+      sendRequest(activeTrigger);
+    };
+    callbacks[String(fixture.requestId)] = (error, result) => {
+      void captureResult(error, result, 'child-top-frame-callback');
+    };
+    record('callbacks-installed', {
+      context: 'child-top-frame',
+      requestIds: [fixture.chainSwitchRequestId, fixture.chainVerifyRequestId, fixture.requestId],
+    });
+    return true;
+  }
+
+  function sendRequest(trigger) {
+    if (typeof window.jsBridge?.postEvmMessage !== 'function') {
+      freezeFailure('window.jsBridge.postEvmMessage is unavailable');
+      return;
+    }
+    phase = 'requested';
+    record('request-sent', { trigger, requestJson, requestSha256 });
+    run.disabled = true;
+    try {
+      window.jsBridge.postEvmMessage(requestJson);
+    } catch (error) {
+      freezeFailure(`native bridge rejected the sign request: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  function startChainAdmission(trigger) {
+    activeTrigger = trigger;
+    phase = 'switching-chain';
+    status.className = 'ok';
+    status.textContent = 'SWITCHING STOCK WEBVIEW CONTEXT TO BASE';
+    postBridgeRequest('chain-switch-requested', chainSwitchRequestJson, chainSwitchRequestSha256);
+  }
+
+  function beginRequest(trigger) {
+    if (phase !== 'ready') return;
+    run.disabled = true;
+    if (framed) {
+      phase = 'awaiting-parent-arm';
+      record('framed-run-requested', { sessionId, requestSha256, trigger });
+      window.parent.postMessage({
+        type: 'oneinch-android-sign-run-request-v7',
+        sessionId,
+        requestSha256,
+        experimentId,
+        deploymentId,
+        sessionCommitment,
+      }, parentOrigin);
+      return;
+    }
+    if (!installLocalCallbacks()) return;
+    startChainAdmission(trigger);
+  }
+
+  function scheduleAutostart(trigger) {
+    record('autostart-scheduled', { trigger, delayMs: AUTOSTART_DELAY_MS });
+    status.className = 'ok';
+    status.textContent = `READY — AUTOMATIC CHAIN ADMISSION AND SIGN-ONLY REQUEST IN ${AUTOSTART_DELAY_MS / 1000} SECONDS`;
+    setTimeout(() => {
+      if (phase !== 'ready') return;
+      record('autostart-fired', { trigger });
+      beginRequest(trigger);
+    }, AUTOSTART_DELAY_MS);
+  }
+
+  window.addEventListener('message', event => {
+    if (!framed || !parentOrigin || event.source !== window.parent || event.origin !== parentOrigin) return;
+    const message = event.data;
+    if (!message) return;
+    const matchesSession = message.sessionId === sessionId && message.requestSha256 === requestSha256 && message.experimentId === experimentId && message.deploymentId === deploymentId && message.sessionCommitment === sessionCommitment;
+    if (message.type === 'oneinch-android-sign-parent-autostart-v7') {
+      if (phase !== 'ready' || !matchesSession) {
+        freezeFailure('parent autostart authorization arrived outside the authenticated phase');
+        return;
+      }
+      record('parent-autostart-authorized', { parentOrigin: event.origin });
+      scheduleAutostart('authenticated-parent-autostart');
+      return;
+    }
+    if (message.type === 'oneinch-android-sign-arm-v7') {
+      if (phase !== 'awaiting-parent-arm' || !matchesSession) {
+        freezeFailure('parent arm message arrived outside the authenticated phase');
+        return;
+      }
+      record('parent-arm-accepted', { parentOrigin: event.origin });
+      phase = 'awaiting-dispatch-command';
+      window.parent.postMessage({
+        type: 'oneinch-android-sign-dispatch-ready-v7',
+        sessionId,
+        requestSha256,
+        experimentId,
+        deploymentId,
+        sessionCommitment,
+      }, parentOrigin);
+      status.textContent = 'PARENT CALLBACKS READY — WAITING FOR DISPATCH COMMAND';
+      return;
+    }
+    if (message.type === 'oneinch-android-sign-dispatch-now-v7') {
+      if (phase !== 'awaiting-dispatch-command' || !matchesSession) {
+        freezeFailure('parent dispatch command arrived outside the authenticated phase');
+        return;
+      }
+      record('parent-dispatch-command-accepted', { parentOrigin: event.origin });
+      startChainAdmission('authenticated-parent-dispatch-command');
+      return;
+    }
+    if (message.type === 'oneinch-android-sign-chain-switch-complete-v7') {
+      if (phase !== 'switching-chain' || !matchesSession) {
+        freezeFailure('chain switch completion arrived outside the authenticated phase');
+        return;
+      }
+      record('chain-switch-result', { expectedPhase: true, error: null, result: message.result ?? null });
+      phase = 'verifying-chain';
+      postBridgeRequest('chain-verification-requested', chainVerifyRequestJson, chainVerifyRequestSha256);
+      return;
+    }
+    if (message.type !== 'oneinch-android-sign-chain-verified-v7') return;
+    if (phase !== 'verifying-chain' || !matchesSession || message.chainId !== '0x2105') {
+      freezeFailure('chain verification arrived outside the authenticated Base phase', { chainId: message.chainId ?? null });
+      return;
+    }
+    record('chain-verification-result', { expectedPhase: true, error: null, result: message.chainId, chainId: message.chainId });
+    record('chain-verified', { chainId: message.chainId });
+    sendRequest(activeTrigger);
+  });
+
+  copy.addEventListener('click', async () => {
+    if (!frozenEvidence) return;
+    try {
+      await navigator.clipboard.writeText(frozenEvidence);
+    } catch {
+      evidence.focus();
+      evidence.select();
+      if (!document.execCommand('copy')) {
+        status.className = 'bad';
+        status.textContent = 'COPY FAILED — USE THE TEXTAREA OR DOWNLOAD';
+        return;
+      }
+    }
+    status.className = 'ok';
+    status.textContent = `COPIED FROZEN EVIDENCE — SHA-256 ${frozenEvidenceSha256}`;
+  });
+
+  download.addEventListener('click', () => {
+    if (!frozenEvidence) return;
+    const url = URL.createObjectURL(new Blob([frozenEvidence], { type: 'application/json;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `android-sign-${experimentId}-${fixture.mode}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5_000);
+  });
+
+  recover.addEventListener('click', () => {
+    let stored = null;
+    try { stored = localStorage.getItem(storageKey); } catch {}
+    if (!stored) return;
+    void exposeFrozenEvidence(stored);
+    status.className = 'ok';
+    status.textContent = 'RECOVERED LOCALLY STORED FROZEN EVIDENCE';
+  });
+
+  (async () => {
+    try {
+      if (!isAllowedSecureUrl(new URL(location.href))) throw new Error('child URL must use HTTPS outside localhost');
+      if (autostart !== 'v7') throw new Error('invalid or missing autostart commitment');
+      const address = /^0x[0-9a-fA-F]{40}$/;
+      if (!address.test(fixture.owner ?? '')) throw new Error('invalid owner');
+      if (!address.test(fixture.recipient ?? '')) throw new Error('invalid recipient');
+      if (fixture.owner.toLowerCase() === fixture.recipient.toLowerCase()) throw new Error('owner and recipient must differ');
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(experimentId ?? '')) throw new Error('invalid experiment ID');
+      if (!/^[0-9a-f]{64}$/i.test(deploymentId ?? '')) throw new Error('invalid deployment ID');
+      if (!/^[0-9a-f]{64}$/i.test(sessionCommitment ?? '')) throw new Error('invalid session commitment');
+      if (framed !== Boolean(parentOrigin)) throw new Error('frame relationship and parent origin disagree');
+      if (framed) {
+        const parsedParentOrigin = new URL(parentOrigin);
+        if (!isAllowedSecureUrl(parsedParentOrigin) || parsedParentOrigin.origin !== parentOrigin) throw new Error('invalid parent origin');
+        if (parsedParentOrigin.origin === location.origin) throw new Error('parent and child origins must differ');
+        if (!document.referrer || new URL(document.referrer).origin !== parentOrigin) throw new Error('referrer does not match parent origin');
+      }
+      const request = {
+        id: fixture.requestId,
+        jsonrpc: '2.0',
+        method: 'eth_signTransaction',
+        params: [{
+          from: fixture.owner,
+          to: fixture.recipient,
+          nonce: fixture.nonce,
+          value: fixture.value,
+          gas: fixture.gas,
+          chainId: '0x2105',
+          data: fixture.data,
+        }],
+      };
+      requestJson = JSON.stringify(request);
+      requestSha256 = await sha256(requestJson);
+      chainSwitchRequestJson = JSON.stringify({
+        id: fixture.chainSwitchRequestId,
+        jsonrpc: '2.0',
+        method: 'wallet_switchEthereumChain',
+        params: [{ chainId: '0x2105' }],
+      });
+      chainSwitchRequestSha256 = await sha256(chainSwitchRequestJson);
+      chainVerifyRequestJson = JSON.stringify({
+        id: fixture.chainVerifyRequestId,
+        jsonrpc: '2.0',
+        method: 'eth_chainId',
+        params: [],
+      });
+      chainVerifyRequestSha256 = await sha256(chainVerifyRequestJson);
+      documentIdentity = await probeDocumentIdentity();
+      phase = 'ready';
+      record('fixture-ready', {
+        requestJson,
+        requestSha256,
+        chainAdmission: {
+          switchRequestJson: chainSwitchRequestJson,
+          switchRequestSha256: chainSwitchRequestSha256,
+          verifyRequestJson: chainVerifyRequestJson,
+          verifyRequestSha256: chainVerifyRequestSha256,
+        },
+      });
+      try { recover.disabled = localStorage.getItem(storageKey) == null; } catch { recover.disabled = true; }
+
+      if (framed) {
+        window.parent.postMessage({
+          type: 'oneinch-android-sign-child-ready-v7',
+          sessionId,
+          requestJson,
+          requestSha256,
+          childOrigin: location.origin,
+          fixture,
+          context: context(),
+          chainAdmission: {
+            switchRequestJson: chainSwitchRequestJson,
+            switchRequestSha256: chainSwitchRequestSha256,
+            verifyRequestJson: chainVerifyRequestJson,
+            verifyRequestSha256: chainVerifyRequestSha256,
+          },
+        }, parentOrigin);
+        status.className = 'ok';
+        status.textContent = 'FRAMED CHILD READY — WAITING FOR PARENT AUTOSTART AUTHORIZATION';
+      } else {
+        scheduleAutostart('direct-top-frame-autostart');
+      }
+      render();
+    } catch (error) {
+      fail(error instanceof Error ? error.message : String(error));
+    }
+  })();
+})();
+</script>
+</body>
+</html>
