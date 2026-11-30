@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="strict-origin">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-tVc103k/yCe7BwWVQvDW3BjX9x7Cvi9zhpS4UYZOghc='; style-src 'unsafe-inline'; connect-src 'self'; img-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Controlled Android origin-attribution experiment</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 1rem; line-height: 1.4; }
+    button { font: inherit; padding: .75rem 1rem; margin: .25rem .35rem .5rem 0; touch-action: manipulation; }
+    pre, textarea { box-sizing: border-box; overflow-wrap: anywhere; white-space: pre-wrap; width: 100%; }
+    textarea { min-height: 16rem; }
+    .ok { color: #087a39; }
+    .bad { color: #a11; }
+  </style>
+</head>
+<body>
+  <h1>Controlled Android origin-attribution experiment</h1>
+  <p>This page dispatches one manually initiated Base transaction between researcher-controlled addresses. It never starts automatically and cannot retry.</p>
+  <p id="fixture"></p>
+  <label><input id="armed" type="checkbox" disabled> I selected Base, selected the sealed controlled account, and reviewed the frozen transaction fields.</label>
+  <br>
+  <button id="send" type="button" disabled>Request one controlled transaction</button>
+  <button id="copy" type="button" disabled>Copy frozen evidence</button>
+  <button id="download" type="button" disabled>Download frozen evidence</button>
+  <button id="recover" type="button" disabled>Recover stored evidence</button>
+  <p id="status">Initializing…</p>
+  <p id="evidence-hash"></p>
+  <pre id="summary"></pre>
+  <textarea id="evidence" readonly aria-label="Frozen evidence"></textarea>
+  <template id="session-core">{"schema":"oneinch-android-forum-slides-session-v2","harnessRelease":"oneinch-android-forum-slides-v2","sessionId":"59cc0632-4a80-4b72-bf2a-f85e01ea371f","preparedAt":"2026-11-30T13:56:42.342Z","sourceCommit":"780f344ec5be677cca25ee08be57a391125d3885","delivery":{"topOrigin":"https://gov.1inch.network","slidesOrigin":"https://slides.com","requiredAncestorOrder":["https://slides.com","https://gov.1inch.network"],"liveAuthorizationRequired":true},"network":{"name":"Base","chainId":8453,"chainIdHex":"0x2105"},"valueWei":"1000000000000","transactionMarker":"0xbc0aee21a7c541649afd6b6ac2fd68c0bb180b7ed53c02951a9c45515ad74d65","controlledTransaction":{"from":"0x8DcBaEB5911901Fa19a3795B01c81EC752fBC0D8","to":"0xed8f993B3FdAb4778cFd834327acFc99f52F1772","value":"0xe8d4a51000","data":"0xbc0aee21a7c541649afd6b6ac2fd68c0bb180b7ed53c02951a9c45515ad74d65","chainId":"0x2105"},"request":{"label":"eth_sendTransaction","id":8453102,"json":"{\"id\":8453102,\"jsonrpc\":\"2.0\",\"method\":\"eth_sendTransaction\",\"params\":[{\"from\":\"0x8DcBaEB5911901Fa19a3795B01c81EC752fBC0D8\",\"to\":\"0xed8f993B3FdAb4778cFd834327acFc99f52F1772\",\"value\":\"0xe8d4a51000\",\"data\":\"0xbc0aee21a7c541649afd6b6ac2fd68c0bb180b7ed53c02951a9c45515ad74d65\",\"chainId\":\"0x2105\"}]}","sha256":"9cbd05a358bc8f49a6a7792605d6ce5134c60d9cc75ca2c4b009effb00b00377"},"safety":{"automaticRpcCount":0,"chainSwitchCount":0,"maximumTransactionDispatches":1,"researcherControlledAddressesAndAssetsOnly":true,"maximumCommittedValueWei":"100000000000000"}}</template>
+  <template id="page-config">{"sessionCommitment":"53c9e18ca5fcd843a443fc6685e66d5949da3baedaad61d4dac2040cf83d40df","executingScriptSha256":"b55735d3793fc827bb07059542f0d6dc18d7f71ec2be2f738694b851864e8217"}</template>
+<script>
+(() => {
+  'use strict';
+  const executingScriptText = document.currentScript?.textContent ?? '';
+  const coreText = document.querySelector('#session-core').content.textContent;
+  const configText = document.querySelector('#page-config').content.textContent;
+  const core = JSON.parse(coreText);
+  const config = JSON.parse(configText);
+  const storageKey = `oneinch-forum-slides/${config.sessionCommitment}`;
+  const attemptKey = `${storageKey}/send-attempted`;
+  const records = [];
+  let sequence = 0;
+  let phase = 'initializing';
+  let documentIdentity = null;
+  let frozenEvidence = '';
+  let frozenEvidenceSha256 = '';
+
+  const fixture = document.querySelector('#fixture');
+  const status = document.querySelector('#status');
+  const summary = document.querySelector('#summary');
+  const armed = document.querySelector('#armed');
+  const send = document.querySelector('#send');
+  const copy = document.querySelector('#copy');
+  const download = document.querySelector('#download');
+  const recover = document.querySelector('#recover');
+  const evidence = document.querySelector('#evidence');
+  const evidenceHash = document.querySelector('#evidence-hash');
+
+  function bytesToHex(bytes) {
+    return [...bytes].map(value => value.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function sha256(value) {
+    const bytes = typeof value === 'string' ? new TextEncoder().encode(value) : value;
+    return bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
+  }
+
+  function ancestorOrigins() {
+    return Array.from(location.ancestorOrigins ?? []);
+  }
+
+  function context() {
+    return {
+      origin: location.origin,
+      href: location.href,
+      referrer: document.referrer,
+      framed: window.top !== window,
+      parentIsTop: window.parent === window.top,
+      ancestorOrigins: ancestorOrigins(),
+      secureContext: window.isSecureContext,
+      userAgent: navigator.userAgent,
+      bridge: {
+        jsBridgeType: typeof window.jsBridge,
+        postEvmMessageType: typeof window.jsBridge?.postEvmMessage,
+        callbackRegistryType: typeof window.oneInchIOSProviderCallbacks,
+      },
+      documentIdentity,
+    };
+  }
+
+  function render() {
+    summary.textContent = JSON.stringify({
+      phase,
+      sessionId: core.sessionId,
+      sessionCommitment: config.sessionCommitment,
+      requestSha256: core.request.sha256,
+      controlledTransaction: core.controlledTransaction,
+      page: context(),
+      records,
+    }, null, 2);
+  }
+
+  function record(kind, details = {}) {
+    const entry = { sequence: ++sequence, capturedAt: new Date().toISOString(), kind, details };
+    records.push(entry);
+    render();
+    return entry;
+  }
+
+  function buildEvidence(frozenAt) {
+    return {
+      schema: 'oneinch-android-forum-slides-evidence-v2',
+      frozenAt,
+      phase,
+      session: {
+        sessionId: core.sessionId,
+        harnessRelease: core.harnessRelease,
+        sessionCommitment: config.sessionCommitment,
+        sourceCommit: core.sourceCommit,
+      },
+      page: context(),
+      valueWei: core.valueWei,
+      transactionMarker: core.transactionMarker,
+      controlledTransaction: core.controlledTransaction,
+      request: core.request,
+      boundaries: {
+        automaticRpcCount: 0,
+        chainSwitchCount: 0,
+        maximumTransactionDispatches: 1,
+        callbackObservedByChild: false,
+        transactionResultObservedByChild: false,
+        broadcastRequiresWalletHistoryAndIndependentRpcProof: true,
+        researcherControlledAddressesAndAssetsOnly: true,
+      },
+      records: records.slice(),
+    };
+  }
+
+  async function exposeEvidence(serialized) {
+    frozenEvidence = serialized;
+    frozenEvidenceSha256 = await sha256(serialized);
+    evidence.value = serialized;
+    evidenceHash.textContent = `Frozen evidence: ${new TextEncoder().encode(serialized).length} bytes · SHA-256 ${frozenEvidenceSha256}`;
+    copy.disabled = false;
+    download.disabled = false;
+  }
+
+  function persistSnapshot() {
+    const serialized = JSON.stringify(buildEvidence(new Date().toISOString()), null, 2);
+    localStorage.setItem(storageKey, serialized);
+    return serialized;
+  }
+
+  async function freeze() {
+    if (frozenEvidence) return;
+    const serialized = persistSnapshot();
+    await exposeEvidence(serialized);
+    render();
+  }
+
+  function fail(message, details = {}) {
+    if (phase === 'completed' || phase === 'failed') return;
+    phase = 'failed';
+    armed.disabled = true;
+    send.disabled = true;
+    status.className = 'bad';
+    status.textContent = `FAILED — ${message} — EVIDENCE FROZEN`;
+    record('failure', { message, ...details });
+    void freeze();
+  }
+
+  function requireDeliveryContext() {
+    const ancestors = ancestorOrigins();
+    if (window.top === window) throw new Error('page is not framed');
+    if (window.parent === window.top) throw new Error('page is not a grandchild frame');
+    if (!document.referrer) throw new Error('Slides referrer is absent');
+    const referrerOrigin = new URL(document.referrer).origin;
+    if (referrerOrigin !== core.delivery.slidesOrigin) throw new Error(`immediate parent is ${referrerOrigin}, expected ${core.delivery.slidesOrigin}`);
+    if (ancestors.length !== 2) throw new Error(`expected exactly two ancestor origins, observed ${ancestors.length}`);
+    if (ancestors[0] !== core.delivery.slidesOrigin) throw new Error(`nearest ancestor is ${ancestors[0] ?? 'absent'}, expected Slides`);
+    if (ancestors[1] !== core.delivery.topOrigin) throw new Error(`top ancestor is ${ancestors[1] ?? 'absent'}, expected official forum`);
+    return ancestors;
+  }
+
+  async function probeDocumentIdentity() {
+    const url = new URL(location.href);
+    if (url.username || url.password || url.search || url.hash) throw new Error('child URL must be queryless and credential-free');
+    const filenameMatch = /\/([0-9a-f]{64})\.html$/i.exec(url.pathname);
+    if (!filenameMatch) throw new Error('child filename is not a full SHA-256');
+    const filenameSha256 = filenameMatch[1].toLowerCase();
+    const registrations = navigator.serviceWorker ? await navigator.serviceWorker.getRegistrations() : [];
+    if (navigator.serviceWorker?.controller || registrations.length !== 0) throw new Error('service-worker state prevents document attribution');
+    const scriptSha256 = await sha256(executingScriptText);
+    if (scriptSha256 !== config.executingScriptSha256) throw new Error('executing script differs from the sealed commitment');
+    const coreSha256 = await sha256(coreText);
+    if (coreSha256 !== config.sessionCommitment) throw new Error('embedded session core commitment mismatch');
+    const identity = {
+      responseUrl: url.href,
+      responseBytes: null,
+      responseSha256: null,
+      filenameSha256,
+      executingScriptSha256: scriptSha256,
+      sessionCoreSha256: coreSha256,
+      sameUrlProbe: { status: 'unavailable', error: null },
+      serviceWorkerControlled: false,
+      serviceWorkerRegistrationCount: 0,
+    };
+    try {
+      const response = await fetch(url.href, { cache: 'no-store', credentials: 'same-origin', redirect: 'error' });
+      if (!response.ok || response.url !== url.href) throw new Error('same-URL response probe mismatch');
+      const contentType = response.headers.get('content-type') ?? '';
+      if (!contentType.toLowerCase().includes('text/html')) throw new Error('same-URL response is not HTML');
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      const responseSha256 = await sha256(bytes);
+      if (responseSha256 !== filenameSha256) throw new Error('child response SHA-256 differs from its filename');
+      identity.responseBytes = bytes.length;
+      identity.responseSha256 = responseSha256;
+      identity.sameUrlProbe = { status: 'verified', contentType };
+    } catch (error) {
+      identity.sameUrlProbe = { status: 'unavailable', error: error instanceof Error ? error.message : String(error) };
+    }
+    return identity;
+  }
+
+  function beginSend(event) {
+    if (phase !== 'ready' || !armed.checked) return;
+    if (!event.isTrusted) throw new Error('transaction dispatch did not originate from a trusted user event');
+    requireDeliveryContext();
+    if (typeof window.jsBridge?.postEvmMessage !== 'function') throw new Error('stock EVM bridge is unavailable');
+    try {
+      if (localStorage.getItem(attemptKey)) throw new Error('controlled transaction was already attempted in this session');
+      localStorage.setItem(attemptKey, new Date().toISOString());
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('already attempted')) throw error;
+      throw new Error('cannot persist one-attempt guard');
+    }
+    phase = 'dispatching';
+    armed.disabled = true;
+    send.disabled = true;
+    record('transaction-dispatch-start', {
+      trustedUserEvent: event.isTrusted,
+      requestJson: core.request.json,
+      requestSha256: core.request.sha256,
+    });
+    persistSnapshot();
+    window.jsBridge.postEvmMessage(core.request.json);
+    record('bridge-dispatch-returned', {
+      note: 'Synchronous Java bridge return is not a wallet callback, broadcast result, or transaction result.',
+    });
+    phase = 'dispatched';
+    status.className = 'ok';
+    status.textContent = 'CONTROLLED REQUEST DISPATCHED ONCE — COMPLETE NATIVE CONFIRMATION, THEN EXPORT EVIDENCE';
+    void freeze();
+  }
+
+  armed.addEventListener('change', event => {
+    if (phase !== 'ready') return;
+    send.disabled = !event.currentTarget.checked;
+    record('manual-readiness-changed', { checked: event.currentTarget.checked, trustedUserEvent: event.isTrusted });
+  });
+  send.addEventListener('click', event => {
+    try { beginSend(event); } catch (error) { fail(error instanceof Error ? error.message : String(error)); }
+  });
+
+  copy.addEventListener('click', async () => {
+    if (!frozenEvidence) return;
+    try {
+      await navigator.clipboard.writeText(frozenEvidence);
+    } catch {
+      evidence.focus();
+      evidence.select();
+      if (!document.execCommand('copy')) {
+        status.className = 'bad';
+        status.textContent = 'COPY FAILED — USE THE TEXTAREA OR DOWNLOAD';
+        return;
+      }
+    }
+    status.className = 'ok';
+    status.textContent = `COPIED FROZEN EVIDENCE — SHA-256 ${frozenEvidenceSha256}`;
+  });
+
+  download.addEventListener('click', () => {
+    if (!frozenEvidence) return;
+    const url = URL.createObjectURL(new Blob([frozenEvidence], { type: 'application/json;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `oneinch-forum-slides-${core.sessionId}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5_000);
+  });
+
+  recover.addEventListener('click', () => {
+    let stored = null;
+    try { stored = localStorage.getItem(storageKey); } catch {}
+    if (!stored) return;
+    phase = 'recovered';
+    void exposeEvidence(stored);
+    status.className = 'ok';
+    status.textContent = 'RECOVERED STORED EVIDENCE — REQUEST REMAINS PERMANENTLY DISABLED';
+    render();
+  });
+
+  void (async () => {
+    try {
+      if (core.schema !== 'oneinch-android-forum-slides-session-v2') throw new Error('unexpected session schema');
+      if (core.harnessRelease !== 'oneinch-android-forum-slides-v2') throw new Error('unexpected harness release');
+      if (core.request.sha256 !== await sha256(core.request.json)) throw new Error('request commitment mismatch');
+      if (JSON.stringify(JSON.parse(core.request.json)) !== core.request.json) throw new Error('request is not compact canonical JSON');
+      const request = JSON.parse(core.request.json);
+      if (request.method !== 'eth_sendTransaction' || request.params?.length !== 1) throw new Error('unexpected transaction request');
+      if (JSON.stringify(request.params[0]) !== JSON.stringify(core.controlledTransaction)) throw new Error('transaction differs from session commitment');
+      if (!/Android .*1inchWallet/.test(navigator.userAgent)) throw new Error('stock Android 1inch Wallet user agent is absent');
+      let stored = null;
+      let priorAttempt = null;
+      try {
+        stored = localStorage.getItem(storageKey);
+        priorAttempt = localStorage.getItem(attemptKey);
+      } catch {}
+      if (stored) {
+        phase = 'recovered';
+        await exposeEvidence(stored);
+        status.className = 'ok';
+        status.textContent = 'RECOVERED STORED EVIDENCE — NO REQUEST ENABLED';
+        render();
+        return;
+      }
+      if (priorAttempt) throw new Error(`controlled transaction was attempted on a prior page load at ${priorAttempt}`);
+      documentIdentity = await probeDocumentIdentity();
+      const ancestors = requireDeliveryContext();
+      if (typeof window.jsBridge?.postEvmMessage !== 'function') throw new Error('stock EVM bridge is unavailable');
+      phase = 'ready';
+      armed.disabled = false;
+      recover.disabled = true;
+      fixture.textContent = `From ${core.controlledTransaction.from} to ${core.controlledTransaction.to}; value ${core.valueWei} wei; marker ${core.transactionMarker}; Base chain ID 0x2105.`;
+      status.className = 'ok';
+      status.textContent = 'OFFICIAL FORUM → SLIDES → CONTROLLED GRANDCHILD CONTEXT VERIFIED';
+      record('fixture-ready', { ancestors, requestJson: core.request.json, requestSha256: core.request.sha256 });
+      render();
+    } catch (error) {
+      fail(error instanceof Error ? error.message : String(error));
+    }
+  })();
+})();
+</script>
+</body>
+</html>
